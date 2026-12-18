@@ -191,7 +191,7 @@ for page, rel, p in [(pg, pg.relative_to(ROOT).as_posix(), Page()) for pg in PAG
     if weight > MAX_BYTES:
         fail(f"{rel}: {weight} bytes > {MAX_BYTES}")
     if rel == "index.html":
-        words = len(re.findall(r"[A-Za-z0-9][\w'â€™.-]*", text))
+        words = len(re.findall(r"[A-Za-z0-9][\w'’.-]*", text))
         if words > WORD_BUDGET:
             fail(f"index.html: {words} words > budget {WORD_BUDGET}")
         for phrase in SITE.get("mustInclude", []):
