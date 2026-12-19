@@ -15,28 +15,77 @@ Limits, stated so a pass is not over-read:
 import json
 import pathlib, re, sys
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SITE = json.loads((ROOT / "site.json").read_text(encoding="utf-8"))
+ROOT_RESOLVED = ROOT.resolve()
+SITE = json.loads((ROOT / "site.json").read_text(encoding="utf-8-sig"))
 EXCLUDE = set(SITE.get("exclude", []))
 SITE_FILES = [p for p in ROOT.rglob("*") if p.is_file()
-              and not {".git", ".github", "scripts"} & set(p.relative_to(ROOT).parts)
+              and not {".git", ".github", "scripts", ".pytest_cache"} & set(p.relative_to(ROOT).parts)
               and not EXCLUDE & set(p.relative_to(ROOT).parts)
               and p.name not in {"README.md", "site.json"}]
 PAGES = [p for p in SITE_FILES if p.suffix == ".html"]
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+UNSAFE_SCHEMES = {"javascript", "vbscript"}
+DEFAULT_PORTS = {"http": 80, "https": 443}
 BANNED = ["leverage", "synergy", "cutting-edge", "world-class", "best-in-class", "passionate"]
 MAX_BYTES = SITE["maxBytes"]
 WORD_BUDGET = SITE["wordBudget"]
 failures = []
 
-CSP = {}
-_policy = re.search(r'"Content-Security-Policy":\s*"([^"]+)"',
-                    (ROOT / "staticwebapp.config.json").read_text(encoding="utf-8"))
-for _part in (_policy.group(1) if _policy else "").split(";"):
-    _bits = _part.split()
-    if _bits:
-        CSP[_bits[0]] = _bits[1:]
+
+def parse_security_config(config_path):
+    """Parse staticwebapp.config.json and validate required security headers and CSP."""
+    csp = {}
+    problems = []
+    try:
+        config_data = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return csp, [f"staticwebapp.config.json: invalid JSON ({exc})"]
+    if not isinstance(config_data, dict):
+        return csp, ["staticwebapp.config.json: expected JSON object"]
+    raw_headers = config_data.get("globalHeaders")
+    if not isinstance(raw_headers, dict):
+        return csp, ["staticwebapp.config.json: missing globalHeaders object"]
+    headers = {str(k).lower(): v for k, v in raw_headers.items()}
+    csp_raw = headers.get("content-security-policy")
+    if not isinstance(csp_raw, str) or not csp_raw.strip():
+        problems.append("staticwebapp.config.json: missing Content-Security-Policy header")
+    else:
+        for part in csp_raw.split(";"):
+            bits = part.split()
+            if not bits:
+                problems.append("staticwebapp.config.json: empty CSP directive (check for ';;' or trailing ';')")
+                continue
+            name = bits[0].lower()
+            if name in csp:
+                problems.append(f"staticwebapp.config.json: duplicate CSP directive {name!r}")
+            csp[name] = bits[1:]
+    for hdr, expected in (
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+    ):
+        actual = headers.get(hdr)
+        if not isinstance(actual, str) or actual.strip().lower() != expected.lower():
+            problems.append(f"staticwebapp.config.json: {hdr} must be {expected!r}")
+    for directive, expected in (
+        ("default-src", ["'none'"]),
+        ("script-src", ["'none'"]),
+        ("object-src", ["'none'"]),
+        ("frame-ancestors", ["'none'"]),
+        ("base-uri", ["'self'"]),
+        ("form-action", ["'none'"]),
+    ):
+        if [token.lower() for token in csp.get(directive, [])] != expected:
+            problems.append(f"staticwebapp.config.json: CSP {directive} must be {' '.join(expected)}")
+    return csp, problems
+
+
+CSP, _header_failures = parse_security_config(ROOT / "staticwebapp.config.json")
+failures.extend(_header_failures)
 
 
 def fail(msg):
@@ -50,14 +99,25 @@ class Page(HTMLParser):
         self.loads = []
         self.in_main = 0
         self.has_inline_style = self.has_script = False
+        self.event_handlers = []
+        self.unsafe_urls = []
         self.lang = None
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
+        a = {k.lower(): v for k, v in attrs}
         if tag == "html":
             self.lang = a.get("lang")
         if a.get("style"):
             self.has_inline_style = True
+        for name in a:
+            if name.startswith("on") and len(name) > 2:
+                self.event_handlers.append(f"<{tag} {name}>")
+        for attr_name in ("href", "src", "action", "formaction"):
+            raw_url = a.get(attr_name)
+            if isinstance(raw_url, str):
+                cleaned = re.sub(r"[\x00-\x20]+", "", raw_url)
+                if urlsplit(cleaned).scheme.lower() in UNSAFE_SCHEMES:
+                    self.unsafe_urls.append(raw_url.strip())
         if "id" in a:
             self.ids.add(a["id"])
         if tag == "main":
@@ -97,28 +157,85 @@ class Page(HTMLParser):
             self.text.append(data)
 
 
-def resolve(page, href):
+def resolve(page, href, root=ROOT_RESOLVED):
     path = href.split("#")[0].split("?")[0]
     if not path:
-        return page
-    target = (ROOT / path.lstrip("/")) if path.startswith("/") else (page.parent / path)
-    if target.is_dir():
-        target = target / "index.html"
-    return target if target.is_file() else None
+        return page.resolve()
+    target = (root / path.lstrip("/")) if path.startswith("/") else (page.parent / path)
+    try:
+        resolved = target.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root):
+        return None
+    if resolved.is_dir():
+        resolved = (resolved / "index.html").resolve()
+        if not resolved.is_relative_to(root):
+            return None
+    return resolved if resolved.is_file() else None
 
 
 def target_of(page, href):
-    return resolve(page, href) or page
+    return resolve(page, href) or page.resolve()
 
 
-def csp_allows(directive, url):
-    sources = CSP.get(directive, CSP.get("default-src", []))
+def _source_allows_url(source, url):
+    try:
+        parsed_url = urlsplit(url)
+        url_scheme = parsed_url.scheme.lower()
+        url_host = (parsed_url.hostname or "").lower()
+        url_port = parsed_url.port if parsed_url.port is not None else DEFAULT_PORTS.get(url_scheme)
+    except ValueError:
+        return False
+    if not url_host or url_scheme not in DEFAULT_PORTS or url_port is None:
+        return False
+    s = source.strip()
+    if not s or s == "'none'":
+        return False
+    if s.lower() == f"{url_scheme}:":
+        return True
+    if "://" in s:
+        try:
+            parsed_src = urlsplit(s)
+            src_scheme = parsed_src.scheme.lower()
+            src_host = (parsed_src.hostname or "").lower()
+            src_port = parsed_src.port if parsed_src.port is not None else DEFAULT_PORTS.get(src_scheme)
+        except ValueError:
+            return False
+        if src_scheme != url_scheme or not src_host or src_port != url_port:
+            return False
+        if parsed_src.path and parsed_src.path != "/":
+            url_path = parsed_url.path or "/"
+            if parsed_src.path.endswith("/"):
+                if not url_path.startswith(parsed_src.path):
+                    return False
+            elif url_path != parsed_src.path:
+                return False
+    else:
+        if s.startswith("'") or "/" in s:
+            return False
+        try:
+            parsed_src = urlsplit(f"{url_scheme}://{s}")
+            src_host = (parsed_src.hostname or "").lower()
+            src_port = parsed_src.port if parsed_src.port is not None else DEFAULT_PORTS[url_scheme]
+        except ValueError:
+            return False
+        if not src_host or src_port != url_port:
+            return False
+    if src_host.startswith("*."):
+        suffix = src_host[1:]
+        return url_host.endswith(suffix) and len(url_host) > len(suffix)
+    return url_host == src_host
+
+
+def csp_allows(directive, url, csp=None):
+    policy = CSP if csp is None else csp
+    sources = policy.get(directive.lower(), policy.get("default-src", []))
     if url.startswith(("http://", "https://", "//")):
-        host = re.sub(r"^(https?:)?//", "", url).split("/")[0]
-        return any(host == src or src.endswith("//" + host) for src in sources)
-    if url.startswith("data:"):
-        return "data:" in sources
-    return "'self'" in sources
+        return any(_source_allows_url(src, url) for src in sources)
+    if url.lower().startswith("data:"):
+        return any(src.lower() == "data:" for src in sources)
+    return any(src.lower() == "'self'" for src in sources)
 
 
 def dependencies(page, loads):
@@ -169,12 +286,19 @@ for page, rel, p in [(pg, pg.relative_to(ROOT).as_posix(), Page()) for pg in PAG
         fail(f"{rel}: script present (noJs, CSP script-src 'none')")
     if p.has_inline_style:
         fail(f"{rel}: inline style present (CSP style-src 'self')")
-    PAGE_IDS[page] = p.ids
+    for handler in p.event_handlers:
+        fail(f"{rel}: inline event handler {handler} present")
+    for bad_url in p.unsafe_urls:
+        fail(f"{rel}: unsafe URL scheme {bad_url!r}")
+    PAGE_IDS[page.resolve()] = p.ids
     PARSED.append((page, rel, p))
     for directive, url in p.loads:
         if not csp_allows(directive, url):
             fail(f"{rel}: {url} blocked by CSP {directive}")
     for href in p.hrefs + p.srcs:
+        cleaned_href = re.sub(r"[\x00-\x20]+", "", href)
+        if urlsplit(cleaned_href).scheme.lower() in UNSAFE_SCHEMES:
+            continue
         if href.startswith(("http://", "https://", "mailto:")):
             continue
         if href.startswith("#"):
@@ -213,9 +337,14 @@ cname = (ROOT / "CNAME").read_text(encoding="utf-8").strip() if (ROOT / "CNAME")
 if cname != SITE["cname"]:
     fail(f"CNAME is {cname!r}, not {SITE['cname']!r}")
 
-print(f"checked {len(PAGES)} pages, {len(SITE_FILES)} site files; "
-      f"contrast ink {contrast(tokens['ink'], tokens['bg']):.1f}, "
-      f"muted {contrast(tokens['muted'], tokens['bg']):.1f}, "
-      f"accent {contrast(tokens['accent'], tokens['bg']):.1f}")
-print("\n".join(failures) if failures else "all checks passed")
-sys.exit(1 if failures else 0)
+def main():
+    print(f"checked {len(PAGES)} pages, {len(SITE_FILES)} site files; "
+          f"contrast ink {contrast(tokens['ink'], tokens['bg']):.1f}, "
+          f"muted {contrast(tokens['muted'], tokens['bg']):.1f}, "
+          f"accent {contrast(tokens['accent'], tokens['bg']):.1f}")
+    print("\n".join(failures) if failures else "all checks passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
